@@ -106,10 +106,20 @@ func TestCapConstants(t *testing.T) {
 
 	// Verify the capability constants match Linux kernel values.
 	assert.Equal(t, uintptr(0), CapChown)
+	assert.Equal(t, uintptr(1), CapDACOverride)
+	assert.Equal(t, uintptr(2), CapDACReadSearch)
+	assert.Equal(t, uintptr(3), CapFowner)
+	assert.Equal(t, uintptr(4), CapFsetid)
 	assert.Equal(t, uintptr(5), CapKill)
 	assert.Equal(t, uintptr(6), CapSetGID)
 	assert.Equal(t, uintptr(7), CapSetUID)
+	assert.Equal(t, uintptr(8), CapSetPCap)
 	assert.Equal(t, uintptr(10), CapNetBindService)
+	assert.Equal(t, uintptr(13), CapNetRaw)
+	assert.Equal(t, uintptr(18), CapSysChroot)
+	assert.Equal(t, uintptr(27), CapMknod)
+	assert.Equal(t, uintptr(29), CapAuditWrite)
+	assert.Equal(t, uintptr(31), CapSetFCap)
 }
 
 func TestCapLastCap_ReadsProc(t *testing.T) {
