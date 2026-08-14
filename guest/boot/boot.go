@@ -91,12 +91,8 @@ func Run(logger *slog.Logger, opts ...Option) (shutdown func(), err error) {
 	}
 
 	// 8. Drop unneeded capabilities from the bounding set.
-	logger.Info("dropping unnecessary capabilities")
-	if err := harden.DropBoundingCaps(
-		harden.CapSetUID,
-		harden.CapSetGID,
-		harden.CapNetBindService,
-	); err != nil {
+	logger.Info("dropping unnecessary capabilities", "kept", len(cfg.keepCaps))
+	if err := harden.DropBoundingCaps(cfg.keepCaps...); err != nil {
 		return nil, fmt.Errorf("dropping capabilities: %w", err)
 	}
 

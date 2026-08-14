@@ -5,6 +5,8 @@
 
 package boot
 
+import "github.com/stacklok/go-microvm/guest/harden"
+
 // Option configures the boot sequence. Use the With* functions to create options.
 type Option interface {
 	apply(*config)
@@ -34,6 +36,7 @@ type config struct {
 	lockdownRoot        bool
 	sshAgentForwarding  bool
 	seccomp             bool
+	keepCaps            []uintptr
 	tmpSizeMiB          uint32
 	disableSSH          bool
 }
@@ -55,6 +58,11 @@ func defaultConfig() *config {
 		userUID:             1000,
 		userGID:             1000,
 		lockdownRoot:        true,
+		keepCaps: []uintptr{
+			harden.CapSetUID,
+			harden.CapSetGID,
+			harden.CapNetBindService,
+		},
 	}
 }
 
@@ -146,6 +154,23 @@ func WithTmpSize(mib uint32) Option {
 // enable this; the bbox-k8s ttrpc-over-vsock path does.
 func WithoutSSH() Option {
 	return optionFunc(func(c *config) { c.disableSSH = true })
+}
+
+// WithKeepCaps sets the capabilities retained in the bounding set when the boot
+// sequence hardens the guest. It replaces the default set rather than adding to
+// it, so a caller states the whole set it needs.
+//
+// The default keeps only what the boot sequence itself requires, which suits a
+// guest running a fixed workload. It is too narrow for a general-purpose sandbox:
+// without CAP_DAC_OVERRIDE a root session cannot write to a virtio-fs share owned
+// by another uid, and without CAP_CHOWN, CAP_FOWNER and CAP_FSETID a package
+// manager cannot install anything. Callers that boot arbitrary images and let a
+// user work in them should pass the set their workload needs.
+//
+// Capabilities cannot be added back to a bounding set, so this is the only chance
+// to decide.
+func WithKeepCaps(caps ...uintptr) Option {
+	return optionFunc(func(c *config) { c.keepCaps = caps })
 }
 
 // WithSeccomp controls whether a seccomp BPF blocklist filter is

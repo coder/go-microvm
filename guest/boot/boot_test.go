@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/stacklok/go-microvm/guest/harden"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -30,6 +32,20 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Equal(t, uint32(1000), cfg.userUID)
 	assert.Equal(t, uint32(1000), cfg.userGID)
 	assert.True(t, cfg.lockdownRoot)
+	assert.Equal(t, []uintptr{harden.CapSetUID, harden.CapSetGID, harden.CapNetBindService}, cfg.keepCaps)
+}
+
+func TestWithKeepCaps(t *testing.T) {
+	t.Parallel()
+	cfg := defaultConfig()
+
+	// The option replaces the default set instead of adding to it, so a caller
+	// that needs a narrower set can ask for one.
+	WithKeepCaps(harden.CapDACOverride, harden.CapChown).apply(cfg)
+	assert.Equal(t, []uintptr{harden.CapDACOverride, harden.CapChown}, cfg.keepCaps)
+
+	WithKeepCaps().apply(cfg)
+	assert.Empty(t, cfg.keepCaps)
 }
 
 func TestWithWorkspaceReadOnly(t *testing.T) {
