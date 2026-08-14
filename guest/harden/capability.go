@@ -10,18 +10,28 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// Linux capability constants. Only the subset typically needed by guest
-// init processes is defined here.
+// Linux capability constants.
 const (
 	CapChown          uintptr = 0
-	CapSetUID         uintptr = 7
-	CapSetGID         uintptr = 6
+	CapDACOverride    uintptr = 1
+	CapDACReadSearch  uintptr = 2
+	CapFowner         uintptr = 3
+	CapFsetid         uintptr = 4
 	CapKill           uintptr = 5
+	CapSetGID         uintptr = 6
+	CapSetUID         uintptr = 7
+	CapSetPCap        uintptr = 8
 	CapNetBindService uintptr = 10
+	CapNetRaw         uintptr = 13
+	CapSysChroot      uintptr = 18
+	CapMknod          uintptr = 27
+	CapAuditWrite     uintptr = 29
+	CapSetFCap        uintptr = 31
 )
 
 // capLastCap reads the highest valid capability number from
@@ -73,11 +83,31 @@ func DropBoundingCaps(keep ...uintptr) error {
 	return nil
 }
 
-// capBSetDrop calls prctl(PR_CAPBSET_DROP, cap) to remove a single
-// capability from the bounding set.
+// capBSetDrop removes a single capability from the bounding set of every thread
+// in the process.
+//
+// prctl(PR_CAPBSET_DROP) acts on the calling thread alone, and the Go runtime
+// multiplexes goroutines across threads, so calling it directly leaves the
+// process with a mixture of bounding sets: whichever thread happened to run this
+// loses the capability and every other thread keeps it. A child process inherits
+// the bounding set of the thread that forked it, so with a plain prctl the
+// hardening applies to some descendants and not others, at random. That is worse
+// than not hardening at all, because the result is both insecure and
+// nondeterministic: processes that need a dropped capability fail intermittently.
+//
+// AllThreadsSyscall applies the prctl to every thread, and threads created later
+// inherit the bounding set of their creator, so the process stays uniform. It is
+// unsupported in binaries linked against cgo, where the runtime cannot enumerate
+// threads it did not create; there the per-thread call is the only option, so
+// this falls back to it rather than refusing to harden at all.
 func capBSetDrop(cap uintptr) error {
-	if err := unix.Prctl(unix.PR_CAPBSET_DROP, cap, 0, 0, 0); err != nil {
-		return fmt.Errorf("prctl(PR_CAPBSET_DROP, %d): %w", cap, err)
+	if _, _, errno := syscall.AllThreadsSyscall(unix.SYS_PRCTL, unix.PR_CAPBSET_DROP, cap, 0); errno != 0 {
+		if errno != syscall.ENOTSUP {
+			return fmt.Errorf("prctl(PR_CAPBSET_DROP, %d) on all threads: %w", cap, errno)
+		}
+		if err := unix.Prctl(unix.PR_CAPBSET_DROP, cap, 0, 0, 0); err != nil {
+			return fmt.Errorf("prctl(PR_CAPBSET_DROP, %d): %w", cap, err)
+		}
 	}
 	return nil
 }
