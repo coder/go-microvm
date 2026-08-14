@@ -32,6 +32,7 @@ type Provider struct {
 	listener        net.Listener
 	sockPath        string
 	relay           *firewall.Relay
+	dnsHook         firewall.DNSHook
 	bgCtx           context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
@@ -39,9 +40,33 @@ type Provider struct {
 	runningServices []runningService
 }
 
+// Option configures a Provider before it is started.
+type Option func(*Provider)
+
+// WithDNSHook installs a caller-supplied DNS hook in the firewall relay.
+//
+// The relay consults the hook for every UDP frame to or from port 53, before
+// the packet filter runs, and a hook that answers a query has that answer
+// written straight back to the guest. That makes it the only place a caller can
+// see, record or resolve guest DNS: the virtual network's own resolver already
+// owns the gateway's port 53, so a resolver the caller runs on the host is
+// unreachable from the guest, and the gvisor stack exposes no way to listen for
+// UDP inside it.
+//
+// It conflicts with [propnet.Config.EgressPolicy], which builds a hook of its
+// own. Start reports an error when both are set rather than silently dropping
+// one of them.
+func WithDNSHook(hook firewall.DNSHook) Option {
+	return func(p *Provider) { p.dnsHook = hook }
+}
+
 // NewProvider creates a new hosted network provider.
-func NewProvider() *Provider {
-	return &Provider{}
+func NewProvider(opts ...Option) *Provider {
+	p := &Provider{}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
 }
 
 // Start launches the virtual network and begins listening on a Unix socket.
@@ -52,6 +77,10 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 
 	if p.vn != nil {
 		return fmt.Errorf("provider already started")
+	}
+
+	if p.dnsHook != nil && cfg.EgressPolicy != nil {
+		return fmt.Errorf("egress policy and a caller-supplied DNS hook both intercept DNS: set only one")
 	}
 
 	// Redirect gvisor-tap-vsock's logrus output through slog so it follows
@@ -106,9 +135,13 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 
 	if cfg.EgressPolicy != nil {
 		p.relay = p.buildEgressRelay(bgCtx, cfg)
-	} else if len(cfg.FirewallRules) > 0 {
+	} else if len(cfg.FirewallRules) > 0 || p.dnsHook != nil {
 		filter := firewall.NewFilter(cfg.FirewallRules, cfg.FirewallDefaultAction)
-		p.relay = firewall.NewRelay(filter)
+		if p.dnsHook != nil {
+			p.relay = firewall.NewRelayWithDNSHook(filter, p.dnsHook)
+		} else {
+			p.relay = firewall.NewRelay(filter)
+		}
 		filter.StartExpiry(bgCtx)
 	}
 
