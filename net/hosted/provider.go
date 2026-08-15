@@ -6,6 +6,7 @@ package hosted
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -27,17 +28,18 @@ const socketName = "hosted-net.sock"
 // Provider runs a gvisor-tap-vsock VirtualNetwork in the caller's process
 // and exposes a Unix socket for go-microvm-runner to connect to.
 type Provider struct {
-	mu              sync.Mutex
-	vn              *virtualnetwork.VirtualNetwork
-	listener        net.Listener
-	sockPath        string
-	relay           *firewall.Relay
-	dnsHook         firewall.DNSHook
-	bgCtx           context.Context
-	cancel          context.CancelFunc
-	wg              sync.WaitGroup
-	pendingServices []Service
-	runningServices []runningService
+	mu               sync.Mutex
+	vn               *virtualnetwork.VirtualNetwork
+	listener         net.Listener
+	sockPath         string
+	relay            *firewall.Relay
+	dnsHook          firewall.DNSHook
+	bgCtx            context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	forwardListeners []net.Listener
+	pendingServices  []Service
+	runningServices  []runningService
 }
 
 // Option configures a Provider before it is started.
@@ -88,21 +90,12 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 	// of polluting stderr during the terminal session.
 	logbridge.RedirectLogrus()
 
-	// Build port forward map: "127.0.0.1:<host>" -> "<guestIP>:<guest>"
-	forwards := make(map[string]string, len(cfg.Forwards))
-	for _, pf := range cfg.Forwards {
-		hostAddr := fmt.Sprintf("127.0.0.1:%d", pf.Host)
-		guestAddr := fmt.Sprintf("%s:%d", topology.GuestIP, pf.Guest)
-		forwards[hostAddr] = guestAddr
-	}
-
 	// Create the virtual network stack.
 	vn, err := virtualnetwork.New(&types.Configuration{
 		Subnet:            topology.Subnet,
 		GatewayIP:         topology.GatewayIP,
 		GatewayMacAddress: topology.GatewayMAC,
 		MTU:               topology.MTU,
-		Forwards:          forwards,
 	})
 	if err != nil {
 		return fmt.Errorf("create virtual network: %w", err)
@@ -132,6 +125,11 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 	bgCtx, cancel := context.WithCancel(ctx)
 	p.bgCtx = bgCtx
 	p.cancel = cancel
+	if err := p.startForwards(cfg.Forwards); err != nil {
+		cancel()
+		_ = listener.Close()
+		return fmt.Errorf("start port forwards: %w", err)
+	}
 
 	if cfg.EgressPolicy != nil {
 		p.relay = p.buildEgressRelay(bgCtx, cfg)
@@ -165,6 +163,8 @@ func (p *Provider) Stop() {
 	services := p.snapshotAndClearServices()
 	cancel := p.cancel
 	listener := p.listener
+	forwardListeners := p.forwardListeners
+	p.forwardListeners = nil
 	sockPath := p.sockPath
 	p.mu.Unlock()
 
@@ -174,6 +174,9 @@ func (p *Provider) Stop() {
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, ln := range forwardListeners {
+		_ = ln.Close()
 	}
 
 	if listener != nil {
@@ -187,6 +190,65 @@ func (p *Provider) Stop() {
 	if sockPath != "" {
 		_ = os.Remove(sockPath)
 	}
+}
+
+func (p *Provider) startForwards(forwards []propnet.PortForward) error {
+	listeners := make([]net.Listener, 0, len(forwards))
+	for _, forward := range forwards {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", forward.Host))
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			return err
+		}
+		listeners = append(listeners, ln)
+	}
+	p.forwardListeners = listeners
+	for i, ln := range listeners {
+		guestAddr := fmt.Sprintf("%s:%d", topology.GuestIP, forwards[i].Guest)
+		p.wg.Add(1)
+		go p.forwardLoop(p.bgCtx, ln, guestAddr)
+	}
+	return nil
+}
+
+func (p *Provider) forwardLoop(ctx context.Context, ln net.Listener, guestAddr string) {
+	defer p.wg.Done()
+	for {
+		hostConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		p.wg.Add(1)
+		go p.forwardConn(ctx, hostConn, guestAddr)
+	}
+}
+
+func (p *Provider) forwardConn(ctx context.Context, hostConn net.Conn, guestAddr string) {
+	defer p.wg.Done()
+	defer hostConn.Close()
+
+	guestConn, err := p.vn.DialContextTCP(ctx, guestAddr)
+	if err != nil {
+		return
+	}
+	defer guestConn.Close()
+
+	done := make(chan struct{}, 2)
+	copyConn := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, src)
+		done <- struct{}{}
+	}
+	go copyConn(guestConn, hostConn)
+	go copyConn(hostConn, guestConn)
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+	_ = hostConn.Close()
+	_ = guestConn.Close()
+	<-done
 }
 
 // VirtualNetwork returns the underlying gvisor-tap-vsock VirtualNetwork.
