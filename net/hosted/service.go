@@ -32,7 +32,8 @@ const (
 // Services always bind to the gateway IP ([topology.GatewayIP], 192.168.127.1)
 // because that is the only host-side address reachable from the guest. Callers
 // that need to listen on a different address can use
-// [Provider.VirtualNetwork].Listen directly.
+// [Provider.VirtualNetwork].Listen directly. The returned [Network] is a
+// narrow go-microvm API, not gvisor-tap-vsock's VirtualNetwork.
 type Service struct {
 	// Port is the TCP port to listen on at the gateway IP inside the
 	// virtual network.

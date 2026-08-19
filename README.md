@@ -321,7 +321,7 @@ func main() {
 | `net` | No | `Provider` interface and `Config`/`PortForward` types |
 | `net/firewall` | No | Frame-level packet filtering with stateful connection tracking |
 | `net/egress` | No | DNS-based egress policy: intercepts DNS, creates dynamic firewall rules |
-| `net/hosted` | No | Hosted `net.Provider` running VirtualNetwork in caller's process with HTTP services |
+| `net/hosted` | No | Direct hosted gVisor provider with HTTP services and caller-owned TCP forwarding |
 | `net/topology` | No | Shared network topology constants (subnet, gateway, IPs, MTU) |
 | `preflight` | No | `Checker` interface, `Check` struct, built-in KVM/HVF and port checks |
 | `runner` | No | `Spawner` / `ProcessHandle` interfaces for managing the go-microvm-runner subprocess |

@@ -134,7 +134,7 @@ func TestServiceListenError(t *testing.T) {
 	dir := testutil.ShortTempDir(t)
 	p := NewProvider()
 
-	// Port 53 is used by the built-in DNS server in gvisor-tap-vsock.
+	// Port 53 is used by the hosted network's built-in DNS server.
 	p.AddService(Service{
 		Port:    53,
 		Handler: http.NotFoundHandler(),
