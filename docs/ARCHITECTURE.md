@@ -39,7 +39,7 @@ go-microvm solves this with two processes:
 |   4. Run rootfs hooks            | config|   4. SetVMConfig(vCPUs, RAM)      |
 |   5. Write .krun_config.json     |       |   5. SetRoot(rootfsPath)          |
 |   6. Start networking (if custom)|       |   6. Setup networking             |
-|   7. Spawn go-microvm-runner       |       |   7. AddVirtioFS (for each mount) |
+|   7. Spawn go-microvm-runner       |       |   7. Add virtio-fs mounts          |
 |   8. Run post-boot hooks         |       |   8. SetConsoleOutput(logPath)    |
 |   9. Return *VM handle           |       |   9. krun_start_enter()           |
 |                                  |       |      (NEVER RETURNS ON SUCCESS)   |
@@ -115,7 +115,8 @@ C API:
    - If `NetSockPath` is set (custom provider), connect via `AddNetUnixStream()`
    - If `PortForwards` is set (default path), create an in-process
      VirtualNetwork with a socketpair and pass the VM-side fd to libkrun
-7. Add virtio-fs mounts via `AddVirtioFS()` (for each mount)
+7. Add virtio-fs mounts via legacy `AddVirtioFS()` for read-write mounts or
+   `AddVirtioFS3(..., readOnly=true)` for host-enforced read-only mounts
 8. Set console output via `SetConsoleOutput()` (if log path provided)
 9. Call `krun_start_enter()` which takes over the process
 
@@ -352,10 +353,12 @@ This is the same mechanism used by krunvm and podman machine.
 
 ## Networking
 
-go-microvm uses a userspace network stack powered by
-[gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock). All VM
+go-microvm uses userspace network stacks powered by gVisor netstack. All VM
 traffic flows as Ethernet frames with no kernel networking between host and
-guest.
+guest. Runner-side networking uses
+[gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock); the hosted
+provider constructs its gVisor stack directly while reusing exported upstream
+DHCP, DNS, forwarding, and tap switch components.
 
 There are two networking modes:
 
@@ -366,8 +369,9 @@ There are two networking modes:
 
 - **Hosted (caller-side)**: When `WithNetProvider()` is set, the network
   stack runs in the caller's process and exposes a Unix socket that the
-  runner connects to. The `net/hosted` package provides a ready-made
-  implementation that also supports HTTP services on the gateway IP.
+  runner connects to. The `net/hosted` package provides a ready-made direct
+  gVisor implementation with HTTP services and optional catch-all IPv4 TCP
+  forwarding on the gateway IP.
 
 The networking layer is abstracted behind the `net.Provider` interface,
 allowing alternative implementations. An optional frame-level firewall can
@@ -463,11 +467,10 @@ these values to ensure a consistent topology.
 
 ### Hosted Network Provider
 
-The `net/hosted` package implements a `net.Provider` that runs the
-VirtualNetwork in the caller's process rather than inside go-microvm-runner.
-This enables callers to access the VirtualNetwork directly -- for example,
-to create in-process TCP listeners via gonet that are reachable from the
-guest VM without opening real host sockets.
+The `net/hosted` package implements a `net.Provider` that runs a direct
+gVisor stack in the caller's process rather than inside go-microvm-runner.
+Callers receive a narrow `hosted.Network` API for TCP listeners reachable from
+the guest without opening real host sockets.
 
 ```go
 p := hosted.NewProvider()
@@ -475,8 +478,18 @@ vm, err := microvm.Run(ctx, image,
     microvm.WithNetProvider(p),
     microvm.WithPorts(microvm.PortForward{Host: sshPort, Guest: 22}),
 )
-// p.VirtualNetwork() is now available for gonet listeners.
+// p.Network() returns the hosted.Network TCP API.
 ```
+
+#### Transparent TCP Forwarding
+
+`hosted.WithTCPForwarder` replaces the hosted stack's default external TCP
+dialer with a caller-owned catch-all. The callback receives a standard
+`net.Conn`; `RemoteAddr` is the guest's original source and `LocalAddr` is the
+original destination. Gateway listeners and hosted HTTP services take
+precedence, and no fallback host dial occurs when the forwarder is configured.
+UDP is unchanged, so existing DNS and DHCP continue to work while a sandbox's
+frame firewall can keep all other UDP denied.
 
 #### HTTP Services
 
@@ -494,7 +507,7 @@ vm, err := microvm.Run(ctx, image, microvm.WithNetProvider(p))
 The hosted provider exposes a Unix socket (`hosted-net.sock` in the data
 directory) that go-microvm-runner connects to. When firewall rules are
 configured, a `firewall.Relay` is inserted between the runner connection
-and the VirtualNetwork to filter traffic. The relay is accessible via
+and the hosted network to filter traffic. The relay is accessible via
 `Provider.Relay()` for metrics.
 
 ## Extension Points

@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package hosted implements a [net.Provider] that runs the gvisor-tap-vsock
-// VirtualNetwork in the caller's process rather than inside go-microvm-runner.
+// Package hosted implements a [net.Provider] that runs a direct gVisor network
+// stack in the caller's process rather than inside go-microvm-runner.
 //
-// This enables callers to access the VirtualNetwork directly — for example,
-// to create in-process TCP listeners via gonet that are reachable from the
-// guest VM without opening real host sockets.
+// This enables callers to use a narrow hosted network API for in-process TCP
+// listeners reachable from the guest without opening real host sockets.
 //
 // # Usage
 //
@@ -15,7 +14,24 @@
 //	    microvm.WithNetProvider(p),
 //	    microvm.WithPorts(microvm.PortForward{Host: sshPort, Guest: 22}),
 //	)
-//	// p.VirtualNetwork() is now available for gonet listeners.
+//	// p.Network() returns the hosted.Network TCP API.
+//
+// # Transparent TCP Forwarding
+//
+// Use [WithTCPForwarder] to take ownership of every outbound IPv4 TCP
+// connection not handled by a hosted listener. The callback receives a standard
+// net.Conn whose LocalAddr is the guest's original destination and whose
+// RemoteAddr is the original guest source. Configuring the callback disables the
+// hosted network's fallback host dial.
+//
+//	p := hosted.NewProvider(hosted.WithTCPForwarder(
+//	    hosted.TCPForwarderFunc(func(ctx context.Context, conn net.Conn) error {
+//	        return proxy(ctx, conn)
+//	    }),
+//	))
+//
+// Gateway listeners and hosted HTTP services take precedence over the catch-all
+// forwarder. Host-to-guest port forwards are unchanged.
 //
 // # HTTP Services
 //
@@ -29,7 +45,7 @@
 //	// Guest can reach http://192.168.127.1:4483/
 //
 // The provider exposes a Unix socket that go-microvm-runner connects to. Frames
-// are bridged between the runner connection and the VirtualNetwork's QEMU
+// are bridged between the runner connection and the hosted network's QEMU
 // transport. When firewall rules are configured, a [firewall.Relay] is
 // inserted to filter traffic.
 package hosted

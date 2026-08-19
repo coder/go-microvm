@@ -61,6 +61,12 @@ func TestProviderLifecycle(t *testing.T) {
 	// Socket file should be cleaned up.
 	_, err = os.Stat(sockPath)
 	assert.True(t, os.IsNotExist(err), "socket file should be removed after Stop")
+
+	// Host forwards must be released synchronously so a replacement VM can
+	// publish the same port as soon as Stop returns.
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", hostPort))
+	require.NoError(t, err)
+	_ = ln.Close()
 }
 
 func TestVirtualNetworkNilBeforeStart(t *testing.T) {
