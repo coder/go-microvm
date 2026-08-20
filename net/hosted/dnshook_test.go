@@ -49,6 +49,16 @@ func (h *recordingDNSHook) HandleIngress(_ []byte, hdr *firewall.PacketHeader) {
 	h.ingressed <- hdr
 }
 
+func TestProviderRejectsTCPDNSHandlerWithoutDNSHook(t *testing.T) {
+	t.Parallel()
+
+	p := NewProvider(WithTCPDNSHandler(dns.HandlerFunc(func(dns.ResponseWriter, *dns.Msg) {})))
+	err := p.Start(context.Background(), propnet.Config{LogDir: testutil.ShortTempDir(t)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires a DNS hook")
+	assert.Nil(t, p.Network())
+}
+
 func TestProviderTCPDNSHandlerAnswersGuest(t *testing.T) {
 	t.Parallel()
 

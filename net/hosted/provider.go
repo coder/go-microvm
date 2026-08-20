@@ -93,6 +93,9 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 		return fmt.Errorf("provider already started")
 	}
 
+	if p.tcpDNSHandler != nil && p.dnsHook == nil {
+		return fmt.Errorf("TCP DNS handler requires a DNS hook so UDP queries are also intercepted")
+	}
 	if p.dnsHook != nil && cfg.EgressPolicy != nil {
 		return fmt.Errorf("egress policy and a caller-supplied DNS hook both intercept DNS: set only one")
 	}
