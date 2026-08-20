@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +47,57 @@ func (h *recordingDNSHook) HandleEgress(frame []byte, hdr *firewall.PacketHeader
 
 func (h *recordingDNSHook) HandleIngress(_ []byte, hdr *firewall.PacketHeader) {
 	h.ingressed <- hdr
+}
+
+func TestProviderRejectsTCPDNSHandlerWithoutDNSHook(t *testing.T) {
+	t.Parallel()
+
+	p := NewProvider(WithTCPDNSHandler(dns.HandlerFunc(func(dns.ResponseWriter, *dns.Msg) {})))
+	err := p.Start(context.Background(), propnet.Config{LogDir: testutil.ShortTempDir(t)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires a DNS hook")
+	assert.Nil(t, p.Network())
+}
+
+func TestProviderTCPDNSHandlerAnswersGuest(t *testing.T) {
+	t.Parallel()
+
+	queried := make(chan string, 1)
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queried <- req.Question[0].Name
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Answer = append(resp.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP("203.0.113.7").To4(),
+		})
+		require.NoError(t, w.WriteMsg(resp))
+	})
+	p := NewProvider(WithDNSHook(newRecordingDNSHook(nil)), WithTCPDNSHandler(handler))
+	require.NoError(t, p.Start(context.Background(), propnet.Config{LogDir: testutil.ShortTempDir(t)}))
+	defer p.Stop()
+
+	guest := attachGuestStack(t, p.Network())
+	defer guest.Destroy()
+	conn, err := dialGuestTCP(t.Context(), guest, "192.168.127.1:53")
+	require.NoError(t, err)
+	defer conn.Close()
+
+	dnsConn := &dns.Conn{Conn: conn}
+	req := new(dns.Msg)
+	req.SetQuestion("example.com.", dns.TypeA)
+	require.NoError(t, dnsConn.WriteMsg(req))
+	resp, err := dnsConn.ReadMsg()
+	require.NoError(t, err)
+	require.Len(t, resp.Answer, 1)
+	assert.Equal(t, "203.0.113.7", resp.Answer[0].(*dns.A).A.String())
+
+	select {
+	case got := <-queried:
+		assert.Equal(t, "example.com.", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("custom TCP DNS handler did not receive the query")
+	}
 }
 
 func TestProvider_StartWithDNSHook(t *testing.T) {

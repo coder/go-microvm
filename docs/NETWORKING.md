@@ -10,6 +10,7 @@ architecture, and extension points.
 - [Architecture](#architecture)
 - [QEMU Wire Protocol](#qemu-wire-protocol)
 - [Network Topology](#network-topology)
+- [Transparent TCP Forwarding](#transparent-tcp-forwarding)
 - [VirtualNetwork Lifecycle](#virtualnetwork-lifecycle)
 - [Firewall Architecture](#firewall-architecture)
 - [Performance](#performance)
@@ -18,14 +19,16 @@ architecture, and extension points.
 
 ## Overview
 
-go-microvm uses a userspace network stack powered by
-[gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock). All VM
+go-microvm uses userspace network stacks powered by gVisor netstack. All VM
 traffic flows as Ethernet frames with no kernel networking between host and
 guest, and no separate gvproxy binary is needed.
 
-The gvisor-tap-vsock library (used by podman machine, lima, and libkrun) is
-imported directly as a Go dependency. It provides a complete virtual network
-stack including DHCP, DNS, and TCP port forwarding.
+Runner-side networking uses
+[gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock). The hosted
+provider builds its gVisor stack directly while reusing the upstream DHCP, DNS,
+and Ethernet switch components. This removes the hosted provider's dependency
+on the upstream `virtualnetwork.VirtualNetwork` abstraction and lets it install
+a caller-owned TCP forwarder without maintaining a fork.
 
 There are two networking modes:
 
@@ -33,11 +36,11 @@ There are two networking modes:
   process creates a VirtualNetwork connected to libkrun via a socketpair.
   Port forwards are passed in the runner config JSON. This is the simplest
   path -- no Unix socket, no external process coordination.
-- **Hosted (caller-side)**: When `WithNetProvider()` is set (e.g., with
-  `net/hosted.Provider`), the VirtualNetwork runs in the caller's process
-  and exposes a Unix socket that the runner connects to. This allows the
-  caller to access the VirtualNetwork directly for gonet listeners and
-  HTTP services on the gateway IP.
+- **Hosted (caller-side)**: When `WithNetProvider()` is set with
+  `net/hosted.Provider`, a direct gVisor stack runs in the caller's process and
+  exposes a Unix socket that the runner connects to. The caller can create TCP
+  listeners and HTTP services on the gateway IP. It can also install a
+  catch-all outbound TCP forwarder with `hosted.WithTCPForwarder`.
 
 Key properties:
 
@@ -81,8 +84,8 @@ runs as goroutines in the runner process, tied to the VM's lifetime.
 
 ### Hosted Networking (Custom Provider)
 
-When `WithNetProvider()` is set (e.g., `net/hosted.Provider`), the
-VirtualNetwork runs in the caller's process and exposes a Unix socket:
+When `WithNetProvider()` is set to `net/hosted.Provider`, the direct hosted
+gVisor network runs in the caller's process and exposes a Unix socket:
 
 ```
 +----------+                    +-------------------+          +---------+
@@ -194,6 +197,42 @@ framing, making them directly compatible.
 | DNS | Built into VirtualNetwork |
 | Port forwarding | TCP, host-to-guest only |
 
+## Transparent TCP Forwarding
+
+`hosted.WithTCPForwarder` gives the caller ownership of every outbound IPv4 TCP
+connection that is not accepted by a listener inside the hosted network:
+
+```go
+provider := hosted.NewProvider(hosted.WithTCPForwarder(
+    hosted.TCPForwarderFunc(func(ctx context.Context, conn net.Conn) error {
+        source := conn.RemoteAddr() // original guest source IP and port
+        target := conn.LocalAddr()  // original destination IP and port
+        return forward(ctx, conn, source, target)
+    }),
+))
+```
+
+The callback receives a standard `net.Conn`, including deadlines and TCP
+half-close methods through its concrete gVisor connection. The provider closes
+the connection when the callback returns, so the callback must remain active for
+the lifetime of any bidirectional proxying.
+
+The matching order is:
+
+1. A TCP listener inside the hosted network, including gateway listeners and
+   hosted HTTP services.
+2. The catch-all `TCPForwarder`, when configured.
+3. The default host dialer, only when no `TCPForwarder` is configured.
+
+Configuring the forwarder therefore guarantees that the hosted network does not
+dial an external TCP destination itself. Returning an error or returning without
+proxying closes the guest connection. Host-to-guest port forwards are separate
+and remain unchanged.
+
+The forwarder is IPv4 TCP only. UDP keeps the existing hosted network behavior,
+which allows DNS and DHCP to function. A deny-default sandbox firewall continues
+to drop other UDP before it reaches the hosted network.
+
 ## VirtualNetwork Lifecycle
 
 ### Runner-Side (Default Path)
@@ -221,8 +260,9 @@ process:
 
 `Provider.Start()` performs the following:
 
-1. Creates a `virtualnetwork.New()` instance with the network configuration
-   (subnet, gateway, port forwards, DHCP, DNS) using `net/topology` constants.
+1. Builds a direct gVisor stack with the shared subnet, gateway, and MTU.
+   The provider reuses gvisor-tap-vsock's exported DHCP, DNS, tap switch, and
+   default forwarding components, but not its `VirtualNetwork` type.
 2. Starts any registered HTTP services on the VirtualNetwork via
    `VirtualNetwork.Listen()`.
 3. Creates a Unix listener at the socket path (`hosted-net.sock` in the data
@@ -242,7 +282,7 @@ process:
 
 1. Gracefully shuts down HTTP services (5-second timeout per service).
 2. Cancels the context, which signals all goroutines to exit.
-3. Closes the Unix listener.
+3. Closes the Unix listener, port-forward listeners, and gVisor stack.
 4. Waits for the accept loop and all connection handlers to finish.
 5. Removes the socket file.
 
