@@ -54,10 +54,10 @@ type Option func(*Provider)
 // The relay consults the hook for every UDP frame to or from port 53, before
 // the packet filter runs, and a hook that answers a query has that answer
 // written straight back to the guest. That makes it the only place a caller can
-// see, record or resolve guest DNS: the virtual network's own resolver already
+// see, record or resolve UDP DNS: the virtual network's own resolver already
 // owns the gateway's port 53, so a resolver the caller runs on the host is
 // unreachable from the guest, and the gvisor stack exposes no way to listen for
-// UDP inside it.
+// UDP inside it. Use [WithTCPDNSHandler] for the corresponding TCP fallback.
 //
 // It conflicts with [propnet.Config.EgressPolicy], which builds a hook of its
 // own. Start reports an error when both are set rather than silently dropping
