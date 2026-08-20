@@ -13,10 +13,11 @@ import (
 	"sync"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
-	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+	gvdns "github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
@@ -81,7 +82,7 @@ func (n *Network) close() {
 	n.stack.Destroy()
 }
 
-func newNetwork(ctx context.Context, tcpForwarder TCPForwarder) (*Network, error) {
+func newNetwork(ctx context.Context, tcpForwarder TCPForwarder, tcpDNSHandler dns.Handler) (*Network, error) {
 	_, err := net.ParseMAC(topology.GatewayMAC)
 	if err != nil {
 		return nil, fmt.Errorf("parse gateway MAC: %w", err)
@@ -134,14 +135,14 @@ func newNetwork(ctx context.Context, tcpForwarder TCPForwarder) (*Network, error
 	networkStack.SetRouteTable([]tcpip.Route{{Destination: tcpipSubnet, NIC: networkNICID}})
 
 	network := &Network{stack: networkStack, networkSwitch: networkSwitch}
-	if err := network.addServices(ctx, tcpForwarder, ipPool); err != nil {
+	if err := network.addServices(ctx, tcpForwarder, tcpDNSHandler, ipPool); err != nil {
 		network.close()
 		return nil, err
 	}
 	return network, nil
 }
 
-func (n *Network) addServices(ctx context.Context, tcpForwarder TCPForwarder, ipPool *tap.IPPool) error {
+func (n *Network) addServices(ctx context.Context, tcpForwarder TCPForwarder, tcpDNSHandler dns.Handler, ipPool *tap.IPPool) error {
 	if tcpForwarder == nil {
 		var natLock sync.Mutex
 		forward := forwarder.TCP(n.stack, nil, &natLock, false)
@@ -186,14 +187,18 @@ func (n *Network) addServices(ctx context.Context, tcpForwarder TCPForwarder, ip
 		_ = dnsUDP.Close()
 		return fmt.Errorf("listen for DNS over TCP: %w", err)
 	}
-	dnsServer, err := dns.New(dnsUDP, dnsTCP, nil)
+	dnsServer, err := gvdns.New(dnsUDP, dnsTCP, nil)
 	if err != nil {
 		_ = dnsUDP.Close()
 		_ = dnsTCP.Close()
 		return fmt.Errorf("create DNS server: %w", err)
 	}
 	go logServiceError("DNS UDP", dnsServer.Serve)
-	go logServiceError("DNS TCP", dnsServer.ServeTCP)
+	if tcpDNSHandler == nil {
+		go logServiceError("DNS TCP", dnsServer.ServeTCP)
+	} else {
+		go logServiceError("DNS TCP", func() error { return serveTCPDNS(dnsTCP, tcpDNSHandler) })
+	}
 
 	dhcpServer, err := dhcp.New(&types.Configuration{
 		Subnet:            topology.Subnet,
@@ -206,6 +211,10 @@ func (n *Network) addServices(ctx context.Context, tcpForwarder TCPForwarder, ip
 	}
 	go logServiceError("DHCP", dhcpServer.Serve)
 	return nil
+}
+
+func serveTCPDNS(listener net.Listener, handler dns.Handler) error {
+	return (&dns.Server{Listener: listener, Handler: handler}).ActivateAndServe()
 }
 
 func logServiceError(name string, serve func() error) {

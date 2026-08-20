@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +47,41 @@ func (h *recordingDNSHook) HandleEgress(frame []byte, hdr *firewall.PacketHeader
 
 func (h *recordingDNSHook) HandleIngress(_ []byte, hdr *firewall.PacketHeader) {
 	h.ingressed <- hdr
+}
+
+func TestServeTCPDNSUsesCustomHandler(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	queried := make(chan string, 1)
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queried <- req.Question[0].Name
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Answer = append(resp.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP("203.0.113.7").To4(),
+		})
+		require.NoError(t, w.WriteMsg(resp))
+	})
+	go func() { _ = serveTCPDNS(ln, handler) }()
+	t.Cleanup(func() { _ = ln.Close() })
+
+	client := &dns.Client{Net: "tcp", Timeout: 2 * time.Second}
+	req := new(dns.Msg)
+	req.SetQuestion("example.com.", dns.TypeA)
+	resp, _, err := client.Exchange(req, ln.Addr().String())
+	require.NoError(t, err)
+	require.Len(t, resp.Answer, 1)
+	assert.Equal(t, "203.0.113.7", resp.Answer[0].(*dns.A).A.String())
+
+	select {
+	case got := <-queried:
+		assert.Equal(t, "example.com.", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("custom TCP DNS handler did not receive the query")
+	}
 }
 
 func TestProvider_StartWithDNSHook(t *testing.T) {

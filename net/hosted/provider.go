@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/miekg/dns"
+
 	"github.com/stacklok/go-microvm/internal/logbridge"
 	propnet "github.com/stacklok/go-microvm/net"
 	"github.com/stacklok/go-microvm/net/egress"
@@ -31,6 +33,7 @@ type Provider struct {
 	sockPath               string
 	relay                  *firewall.Relay
 	dnsHook                firewall.DNSHook
+	tcpDNSHandler          dns.Handler
 	tcpForwarder           TCPForwarder
 	tcpForwarderConfigured bool
 	bgCtx                  context.Context
@@ -61,6 +64,14 @@ type Option func(*Provider)
 // one of them.
 func WithDNSHook(hook firewall.DNSHook) Option {
 	return func(p *Provider) { p.dnsHook = hook }
+}
+
+// WithTCPDNSHandler replaces the virtual network's default DNS-over-TCP
+// resolver. It is intended to pair with [WithDNSHook]: the hook records and
+// answers ordinary UDP queries, while the handler serves complete responses
+// when a guest retries a truncated answer over TCP.
+func WithTCPDNSHandler(handler dns.Handler) Option {
+	return func(p *Provider) { p.tcpDNSHandler = handler }
 }
 
 // NewProvider creates a new hosted network provider.
@@ -99,7 +110,7 @@ func (p *Provider) Start(ctx context.Context, cfg propnet.Config) error {
 	p.cancel = cancel
 
 	// Create the virtual network stack.
-	vn, err := newNetwork(bgCtx, p.tcpForwarder)
+	vn, err := newNetwork(bgCtx, p.tcpForwarder, p.tcpDNSHandler)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("create virtual network: %w", err)
