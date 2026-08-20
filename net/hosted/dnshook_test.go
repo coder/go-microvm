@@ -49,11 +49,9 @@ func (h *recordingDNSHook) HandleIngress(_ []byte, hdr *firewall.PacketHeader) {
 	h.ingressed <- hdr
 }
 
-func TestServeTCPDNSUsesCustomHandler(t *testing.T) {
+func TestProviderTCPDNSHandlerAnswersGuest(t *testing.T) {
 	t.Parallel()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
 	queried := make(chan string, 1)
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		queried <- req.Question[0].Name
@@ -65,13 +63,21 @@ func TestServeTCPDNSUsesCustomHandler(t *testing.T) {
 		})
 		require.NoError(t, w.WriteMsg(resp))
 	})
-	go func() { _ = serveTCPDNS(ln, handler) }()
-	t.Cleanup(func() { _ = ln.Close() })
+	p := NewProvider(WithDNSHook(newRecordingDNSHook(nil)), WithTCPDNSHandler(handler))
+	require.NoError(t, p.Start(context.Background(), propnet.Config{LogDir: testutil.ShortTempDir(t)}))
+	defer p.Stop()
 
-	client := &dns.Client{Net: "tcp", Timeout: 2 * time.Second}
+	guest := attachGuestStack(t, p.Network())
+	defer guest.Destroy()
+	conn, err := dialGuestTCP(t.Context(), guest, "192.168.127.1:53")
+	require.NoError(t, err)
+	defer conn.Close()
+
+	dnsConn := &dns.Conn{Conn: conn}
 	req := new(dns.Msg)
 	req.SetQuestion("example.com.", dns.TypeA)
-	resp, _, err := client.Exchange(req, ln.Addr().String())
+	require.NoError(t, dnsConn.WriteMsg(req))
+	resp, err := dnsConn.ReadMsg()
 	require.NoError(t, err)
 	require.Len(t, resp.Answer, 1)
 	assert.Equal(t, "203.0.113.7", resp.Answer[0].(*dns.A).A.String())
